@@ -3,227 +3,452 @@
 
 """
 Yahoo-only Equity Options Portfolio Backtester
-(Conviction Sizing + Recency Weighting, ATM Calls/Puts, Black–Scholes pricing)
+================================================
 
-Upgrades vs previous version:
-- Much richer time-series features for the Random Forest:
-    • Lag windows of returns, volatility, RSI, and z-scored price
-    • Rolling trend/slope, skew, kurtosis
-    • Multi-horizon past returns (5/10/20 days)
-- Basic cross-sectional features:
-    • Cross-sectional median-relative return and vol per date
-    • Cross-sectional percentile ranks of past 20d return and AnnVol
+Strategy
+--------
+- Download daily stock data from Yahoo Finance.
+- Build backward-looking technical and cross-sectional features.
+- Train a rolling Random Forest classifier.
+- Predict whether each stock will:
+    0 = fall by more than DOWN_TARGET
+    1 = remain between the two thresholds
+    2 = rise by more than UP_TARGET
+- Select the most confident stocks.
+- Buy ATM calls for bullish predictions.
+- Buy ATM puts for bearish predictions.
+- Size positions using confidence, volatility and portfolio-level limits.
 
-Trading logic is unchanged:
-- Rolling train/hold windows.
-- RF with recency-weighted samples + optional calibration.
-- Top-N selection by conviction |p_up - p_down|.
-- Convert conviction into exposure, then into option premium budgets.
-- Buy ATM calls/puts with Black–Scholes, hold for HOLD_WIN bars.
+Option exit rule
+----------------
+Calls:
+    Sell as soon as the underlying stock reaches 10% above entry.
+
+Puts:
+    Sell as soon as the underlying stock reaches 10% below entry.
+
+If the target is not reached:
+    Hold the option until the end of HOLD_WIN.
+
+Important daily-data limitation
+-------------------------------
+Daily OHLC data does not reveal the exact intraday path.
+
+When a target is reached, this script assumes the underlying price at the
+option sale is exactly the target price. This avoids using the later daily
+close, which would introduce an optimistic assumption after the target was
+already reached.
 """
 
-import warnings, numpy as np, pandas as pd
+import warnings
 from datetime import datetime
+from math import erf, exp, log, sqrt
+
+import numpy as np
+import pandas as pd
 import yfinance as yf
-from tqdm import tqdm
-from math import log, sqrt, exp, erf
 
-from sklearn.ensemble import RandomForestClassifier
 from sklearn.calibration import CalibratedClassifierCV
+from sklearn.ensemble import RandomForestClassifier
+from tqdm import tqdm
 
+
+# Suppress non-critical warnings produced by external libraries.
 warnings.filterwarnings("ignore")
+
+# Ensure reproducibility where possible.
 np.random.seed(42)
 
+
 # ───────────────────────── SETTINGS ─────────────────────────
-START, END        = "2022-01-01", datetime.today().strftime("%Y-%m-%d")
-TRAIN_WIN         = 200
-HOLD_WIN          = 20                # also the option holding window (T)
-INIT_NAV          = 10_000.0
 
-UP_TARGET         = 0.05
-DOWN_TARGET       = -0.05
+# Historical data range.
+START = "2022-01-01"
+END = datetime.today().strftime("%Y-%m-%d")
 
-# Recency weighting
-USE_TIME_DECAY            = True
-DECAY_HALF_LIFE_STEPS     = 120
+# Rolling modeling windows.
+TRAIN_WIN = 200
+HOLD_WIN = 20
 
-# Exposure controls (unchanged logic)
-MAX_ABS_EXPOSURE          = 0.90
-TARGET_ANN_VOL_PER_TRADE  = 0.35
-NEUTRAL_GAP               = 0.10
-MAX_ABS_EXPOSURE_CHANGE   = 0.15
-VOL_GOV_CEIL              = 1.20
+# Initial portfolio value.
+INIT_NAV = 10_000.0
 
-# Option sizing (premium budgets instead of notional)
-# Base premium budget: capital_per * PREMIUM_BUDGET_FRAC; scaled by |exposure|
-PREMIUM_BUDGET_FRAC       = 0.25      # ~25% of capital_per as base premium budget
-MAX_PREMIUM_PER_TRADE     = 0.10      # ≤10% of NAV in premium per name
-PORTFOLIO_PREMIUM_CAP     = 0.40      # ≤40% of NAV total premium deployed
+# Classification thresholds.
+#
+# These thresholds determine the training labels.
+UP_TARGET = 0.05
+DOWN_TARGET = -0.05
 
-# Option pricing
-RISK_FREE_RATE            = 0.00      # daily rates negligible; set to 0
-DIV_YIELD                 = 0.00      # ignore dividends for simplicity
-STICKY_VOL                = True      # use entry IV at exit; if False, recompute from HV at exit
-OPTION_MULTIPLIER         = 100       # US equity options
+# Early option exit threshold.
+#
+# A call exits when the stock reaches:
+#     entry price × 1.10
+#
+# A put exits when the stock reaches:
+#     entry price × 0.90
+OPTION_EXIT_TARGET_PCT = 0.10
 
-# Prob/return clamps
+# Enable or disable the early target exit rule.
+SELL_AT_TARGET = True
+
+
+# ─────────────────────── RECENCY WEIGHTING ───────────────────────
+
+USE_TIME_DECAY = True
+
+# Number of observations after which a sample receives half the weight
+# of the most recent training observation.
+DECAY_HALF_LIFE_STEPS = 120
+
+
+# ─────────────────────── EXPOSURE CONTROLS ───────────────────────
+
+# Maximum absolute directional exposure assigned to one stock.
+MAX_ABS_EXPOSURE = 0.90
+
+# Desired annualized volatility contribution per trade.
+TARGET_ANN_VOL_PER_TRADE = 0.35
+
+# Predictions inside this probability gap are treated as neutral.
+NEUTRAL_GAP = 0.10
+
+# Maximum change in a stock's exposure between consecutive windows.
+MAX_ABS_EXPOSURE_CHANGE = 0.15
+
+# Volatility-governor threshold.
+VOL_GOV_CEIL = 1.20
+
+
+# ───────────────────── OPTION PREMIUM SIZING ─────────────────────
+
+# Base premium budget as a fraction of allocated capital.
+PREMIUM_BUDGET_FRAC = 0.25
+
+# Maximum premium spent on one stock as a fraction of portfolio NAV.
+MAX_PREMIUM_PER_TRADE = 0.10
+
+# Maximum total premium deployed as a fraction of portfolio NAV.
+PORTFOLIO_PREMIUM_CAP = 0.40
+
+
+# ───────────────────────── OPTION PRICING ─────────────────────────
+
+RISK_FREE_RATE = 0.00
+DIV_YIELD = 0.00
+
+# True:
+#     Keep entry volatility constant when valuing the option at exit.
+#
+# False:
+#     Use the historical volatility estimate available at the exit bar.
+STICKY_VOL = True
+
+# Standard US equity option contract multiplier.
+OPTION_MULTIPLIER = 100
+
+# Option fees in basis points of premium on both entry and exit.
+OPTION_FEE_BPS = 20.0
+
+
+# ───────────────────────── MODEL SETTINGS ─────────────────────────
+
+# Prevent extreme probabilities from producing extreme conviction.
 CLIP_PROB = (0.02, 0.98)
 
-# Fees: bps on option premium (both entry and exit)
-OPTION_FEE_BPS = 20.0                 # 0.20% per side of premium
+# Number of stocks selected during each trading window.
+TOP_N_TRADE = 6
 
-# Backtest knobs
-TOP_N_TRADE   = 6
-VERBOSE       = True
-LOG_BUDGETS   = True
+VERBOSE = True
+LOG_BUDGETS = True
 
-# Annualization
-ANNUAL_BARS  = 252
+# Trading-day annualization assumptions.
+ANNUAL_BARS = 252
+
+# Lookback used for historical volatility.
 VOL_LOOKBACK = 30
 
-# Calibration split inside train window
-CALIB_FRAC = 0.2
+# Fraction of the rolling training window used for probability calibration.
+CALIB_FRAC = 0.20
 
-# Time-series feature knobs
-TS_N_LAGS = 20   # number of lagged values to create for key series
+# Number of lagged observations created for selected time-series features.
+TS_N_LAGS = 20
+
 
 # ───────────────────────── UNIVERSE ─────────────────────────
+
 def get_stock_universe():
-    # 10 highly traded, volatile US equities (good options liquidity)
-    return ["PG", "KO", "PEP", "JNJ", "MRK", "WMT", "HD", "MCD", "COST", "IBM"]
+    """Return the stock universe used by the strategy."""
+
+    return [
+        "PG",
+        "KO",
+        "PEP",
+        "JNJ",
+        "MRK",
+        "WMT",
+        "HD",
+        "MCD",
+        "COST",
+        "IBM",
+    ]
+
 
 TICKERS = get_stock_universe()
 
-# ───────────────────────── HELPERS ─────────────────────────
+
+# ───────────────────────── FEATURE HELPERS ─────────────────────────
+
 def compute_rsi(series: pd.Series, n: int = 14) -> pd.Series:
+    """Calculate the simple rolling Relative Strength Index."""
+
     delta = series.diff()
+
     gain = delta.clip(lower=0).rolling(n).mean()
     loss = -delta.clip(upper=0).rolling(n).mean()
-    rs = gain / loss
-    return 100 - 100 / (1 + rs)
 
-def add_lagged_window_features(df: pd.DataFrame, column: str, n_lags: int) -> pd.DataFrame:
-    """Create column_lag1 ... column_lagN using past values of df[column]."""
-    for i in range(1, n_lags + 1):
-        df[f"{column}_lag{i}"] = df[column].shift(i)
+    rs = gain / loss
+
+    return 100.0 - 100.0 / (1.0 + rs)
+
+
+def add_lagged_window_features(
+    df: pd.DataFrame,
+    column: str,
+    n_lags: int,
+) -> pd.DataFrame:
+    """
+    Create lagged versions of a feature.
+
+    For example:
+
+        Return1_lag1
+        Return1_lag2
+        ...
+        Return1_lag20
+    """
+
+    for lag_number in range(1, n_lags + 1):
+        df[f"{column}_lag{lag_number}"] = df[column].shift(lag_number)
+
     return df
+
 
 def rolling_slope(series: pd.Series, window: int) -> pd.Series:
     """
-    Rolling linear regression slope of `series` on time index (0..window-1).
-    Approximates trend strength.
+    Calculate the rolling linear-regression slope of a series.
+
+    The dependent variable is the supplied series and the independent
+    variable is the position inside the rolling window.
     """
+
     x = np.arange(window, dtype=float)
 
     def _slope(y: np.ndarray) -> float:
         if np.any(np.isnan(y)):
             return np.nan
+
         x_mean = x.mean()
         y_mean = y.mean()
-        denom = np.sum((x - x_mean) ** 2)
-        if denom == 0:
+
+        denominator = np.sum((x - x_mean) ** 2)
+
+        if denominator == 0:
             return 0.0
-        return float(np.sum((x - x_mean) * (y - y_mean)) / denom)
+
+        numerator = np.sum((x - x_mean) * (y - y_mean))
+
+        return float(numerator / denominator)
 
     return series.rolling(window).apply(_slope, raw=True)
 
+
 def compute_features(price: pd.Series) -> pd.DataFrame:
-    """Richer time-series feature set for a single ticker."""
+    """
+    Build backward-looking technical features for one stock.
+
+    Most indicators are shifted by one trading bar so that a prediction
+    made before the next market open only uses information available from
+    completed prior bars.
+    """
+
     price = price.astype("float64")
-    ret = price.pct_change()
+    returns = price.pct_change()
 
     df = pd.DataFrame(index=price.index)
 
-    # Basic 1-day lag return
-    df["Return1"] = ret.shift(1)
+    # Previous completed daily return.
+    df["Return1"] = returns.shift(1)
 
-    # Moving averages (levels)
-    ma5  = price.rolling(5).mean()
+    # Moving averages.
+    ma5 = price.rolling(5).mean()
     ma20 = price.rolling(20).mean()
-    df["MA5"]  = ma5.shift(1)
+
+    df["MA5"] = ma5.shift(1)
     df["MA20"] = ma20.shift(1)
 
-    # Deviation from MA5 (raw)
+    # Difference between price and its short moving average.
     df["MA5_Dev"] = (price - ma5).shift(1)
 
-    # Short-term volatility
-    df["Vol5"] = ret.rolling(5).std().shift(1)
+    # Short-term realized volatility.
+    df["Vol5"] = returns.rolling(5).std().shift(1)
 
-    # RSI
+    # RSI.
     df["RSI14"] = compute_rsi(price).shift(1)
 
-    # MACD
-    ema12 = price.ewm(span=12).mean()
-    ema26 = price.ewm(span=26).mean()
+    # MACD.
+    ema12 = price.ewm(span=12, adjust=False).mean()
+    ema26 = price.ewm(span=26, adjust=False).mean()
+
     df["MACD"] = (ema12 - ema26).shift(1)
 
-    # Simple lags of returns (already present, but keep)
-    df["Lag1"] = ret.shift(1)
-    df["Lag2"] = ret.shift(2)
-    df["Lag3"] = ret.shift(3)
+    # Explicit return lags.
+    df["Lag1"] = returns.shift(1)
+    df["Lag2"] = returns.shift(2)
+    df["Lag3"] = returns.shift(3)
 
-    # Normalize some indicators by previous close
-    denom = price.shift(1).replace(0, np.nan)
-    for c in ["MA5", "MA20", "MA5_Dev", "MACD"]:
-        df[c] = df[c] / denom
+    # Normalize price-level indicators by the previous close.
+    previous_close = price.shift(1).replace(0, np.nan)
 
-    # Multi-horizon past returns (backward-looking)
-    df["PastRet5"]  = price.pct_change(5).shift(1)
+    for column in ["MA5", "MA20", "MA5_Dev", "MACD"]:
+        df[column] = df[column] / previous_close
+
+    # Backward-looking multi-period returns.
+    df["PastRet5"] = price.pct_change(5).shift(1)
     df["PastRet10"] = price.pct_change(10).shift(1)
     df["PastRet20"] = price.pct_change(20).shift(1)
 
-    # Annualized volatility from VOL_LOOKBACK
-    df["AnnVol"] = ret.rolling(VOL_LOOKBACK).std().shift(1) * np.sqrt(ANNUAL_BARS)
+    # Annualized historical volatility.
+    df["AnnVol"] = (
+        returns.rolling(VOL_LOOKBACK).std().shift(1)
+        * np.sqrt(ANNUAL_BARS)
+    )
 
-    # Moving-average "premium" metrics
-    df["MA20_raw"]   = ma20
-    df["MA_premium"] = (price / df["MA20_raw"] - 1.0)
+    # Stored auxiliary columns.
+    #
+    # These are excluded from the model feature list below.
+    df["MA20_raw"] = ma20
+    df["MA_premium"] = price / df["MA20_raw"] - 1.0
 
-    # Z-scored price (20-day window)
-    roll_mean_20 = price.rolling(20).mean()
-    roll_std_20  = price.rolling(20).std()
-    df["ZPrice"] = ((price - roll_mean_20) / roll_std_20).shift(1)
+    # Twenty-day z-score of the stock price.
+    rolling_mean_20 = price.rolling(20).mean()
+    rolling_std_20 = price.rolling(20).std()
 
-    # Rolling trend / slope features (price level)
+    df["ZPrice"] = (
+        (price - rolling_mean_20) / rolling_std_20
+    ).shift(1)
+
+    # Rolling trend slopes.
     df["Trend20"] = rolling_slope(price, 20).shift(1)
     df["Trend50"] = rolling_slope(price, 50).shift(1)
 
-    # Rolling skew / kurt of returns
-    df["RetSkew20"] = ret.rolling(20).skew().shift(1)
-    df["RetKurt20"] = ret.rolling(20).kurt().shift(1)
+    # Shape of the return distribution.
+    df["RetSkew20"] = returns.rolling(20).skew().shift(1)
+    df["RetKurt20"] = returns.rolling(20).kurt().shift(1)
 
-    # Time-series lag windows for key series
-    df = add_lagged_window_features(df, "Return1", TS_N_LAGS)
-    df = add_lagged_window_features(df, "Vol5",    TS_N_LAGS)
-    df = add_lagged_window_features(df, "RSI14",   TS_N_LAGS)
-    df = add_lagged_window_features(df, "ZPrice",  TS_N_LAGS)
+    # Expanded lag windows.
+    df = add_lagged_window_features(
+        df,
+        "Return1",
+        TS_N_LAGS,
+    )
 
-    # Store close separately (for labels & options)
+    df = add_lagged_window_features(
+        df,
+        "Vol5",
+        TS_N_LAGS,
+    )
+
+    df = add_lagged_window_features(
+        df,
+        "RSI14",
+        TS_N_LAGS,
+    )
+
+    df = add_lagged_window_features(
+        df,
+        "ZPrice",
+        TS_N_LAGS,
+    )
+
+    # Preserve the actual close for labels and simulation.
     df["Close"] = price
 
     return df
 
+
+# ───────────────────────── PERFORMANCE HELPERS ─────────────────────────
+
 def max_drawdown(series: pd.Series) -> float:
-    roll_max = series.cummax()
-    return (series / roll_max - 1.0).min()
+    """Return the maximum peak-to-trough portfolio drawdown."""
 
-def ann_sharpe(step_returns: pd.Series, steps_per_year: float) -> float:
-    r = step_returns.dropna()
-    if r.empty:
+    rolling_maximum = series.cummax()
+    drawdowns = series / rolling_maximum - 1.0
+
+    return float(drawdowns.min())
+
+
+def ann_sharpe(
+    step_returns: pd.Series,
+    steps_per_year: float,
+) -> float:
+    """Calculate an annualized Sharpe ratio using zero as the benchmark."""
+
+    returns = step_returns.dropna()
+
+    if returns.empty:
         return np.nan
-    mu, sd = r.mean(), r.std(ddof=0)
-    return (mu * steps_per_year) / (sd * np.sqrt(steps_per_year)) if sd > 0 else np.nan
 
-def ann_sortino(step_returns: pd.Series, steps_per_year: float) -> float:
-    r = step_returns.dropna()
-    if r.empty:
+    mean_return = returns.mean()
+    standard_deviation = returns.std(ddof=0)
+
+    if standard_deviation <= 0:
         return np.nan
-    downside = r[r < 0]
-    dd = downside.std(ddof=0)
-    mu = r.mean()
-    return (mu * steps_per_year) / (dd * np.sqrt(steps_per_year)) if dd and dd > 0 else np.nan
 
-def make_rf():
+    return float(
+        mean_return
+        * steps_per_year
+        / (
+            standard_deviation
+            * np.sqrt(steps_per_year)
+        )
+    )
+
+
+def ann_sortino(
+    step_returns: pd.Series,
+    steps_per_year: float,
+) -> float:
+    """Calculate an annualized Sortino ratio."""
+
+    returns = step_returns.dropna()
+
+    if returns.empty:
+        return np.nan
+
+    downside_returns = returns[returns < 0]
+    downside_deviation = downside_returns.std(ddof=0)
+
+    if (
+        pd.isna(downside_deviation)
+        or downside_deviation <= 0
+    ):
+        return np.nan
+
+    return float(
+        returns.mean()
+        * steps_per_year
+        / (
+            downside_deviation
+            * np.sqrt(steps_per_year)
+        )
+    )
+
+
+# ───────────────────────── MODEL HELPERS ─────────────────────────
+
+def make_rf() -> RandomForestClassifier:
+    """Construct a new Random Forest classifier."""
+
     return RandomForestClassifier(
         n_estimators=300,
         max_depth=7,
@@ -234,457 +459,1469 @@ def make_rf():
         class_weight="balanced_subsample",
     )
 
-def calibrate_prefit(model, X_cal, y_cal, sample_weight=None, method="sigmoid"):
+
+def calibrate_prefit(
+    model,
+    X_cal,
+    y_cal,
+    sample_weight=None,
+    method: str = "sigmoid",
+):
+    """
+    Calibrate a model that was already fitted.
+
+    If the calibration sample has only one target class, calibration is
+    skipped because probability calibration requires class variation.
+    """
+
     if len(np.unique(y_cal)) < 2:
         return model
-    cal = CalibratedClassifierCV(model, cv="prefit", method=method)
+
+    calibrated_model = CalibratedClassifierCV(
+        model,
+        cv="prefit",
+        method=method,
+    )
+
     try:
-        cal.fit(X_cal, y_cal, sample_weight=sample_weight)
+        calibrated_model.fit(
+            X_cal,
+            y_cal,
+            sample_weight=sample_weight,
+        )
     except TypeError:
-        cal.fit(X_cal, y_cal)
-    return cal
+        calibrated_model.fit(
+            X_cal,
+            y_cal,
+        )
 
-# ---- Black–Scholes pricing helpers ----
-def _phi(x):  # standard normal CDF
-    return 0.5 * (1.0 + erf(x / sqrt(2.0)))
+    return calibrated_model
 
-def _bs_price(S, K, T, sigma, r=0.0, q=0.0, is_call=True):
-    # Guardrails
+
+# ───────────────────────── BLACK-SCHOLES HELPERS ─────────────────────────
+
+def _phi(x: float) -> float:
+    """Standard normal cumulative distribution function."""
+
+    return 0.5 * (
+        1.0
+        + erf(x / sqrt(2.0))
+    )
+
+
+def _bs_price(
+    S,
+    K,
+    T,
+    sigma,
+    r=0.0,
+    q=0.0,
+    is_call=True,
+) -> float:
+    """
+    Calculate the Black-Scholes value of a European call or put.
+
+    Parameters
+    ----------
+    S:
+        Current stock price.
+
+    K:
+        Option strike.
+
+    T:
+        Remaining time to expiration in years.
+
+    sigma:
+        Annualized volatility.
+
+    r:
+        Annualized risk-free rate.
+
+    q:
+        Annualized dividend yield.
+
+    is_call:
+        True for a call and False for a put.
+    """
+
     S = float(max(S, 1e-12))
     K = float(max(K, 1e-12))
     T = float(max(T, 1e-6))
     sigma = float(max(sigma, 1e-6))
     r = float(r)
     q = float(q)
-    d1 = (log(S / K) + (r - q + 0.5 * sigma * sigma) * T) / (sigma * sqrt(T))
+
+    d1 = (
+        log(S / K)
+        + (
+            r
+            - q
+            + 0.5 * sigma * sigma
+        )
+        * T
+    ) / (
+        sigma * sqrt(T)
+    )
+
     d2 = d1 - sigma * sqrt(T)
-    df_r = exp(-r * T)
-    df_q = exp(-q * T)
+
+    risk_free_discount = exp(-r * T)
+    dividend_discount = exp(-q * T)
+
     if is_call:
-        return df_q * S * _phi(d1) - df_r * K * _phi(d2)
-    else:
-        return df_r * K * _phi(-d2) - df_q * S * _phi(-d1)
+        return float(
+            dividend_discount
+            * S
+            * _phi(d1)
+            - risk_free_discount
+            * K
+            * _phi(d2)
+        )
 
-def _ann_sigma_from_series(price: pd.Series, lookback: int) -> float:
-    ret = price.pct_change()
-    return float(ret.rolling(lookback).std().iloc[-1] * np.sqrt(ANNUAL_BARS))
+    return float(
+        risk_free_discount
+        * K
+        * _phi(-d2)
+        - dividend_discount
+        * S
+        * _phi(-d1)
+    )
 
-def add_cross_sectional_features(feat_by_tkr: dict) -> dict:
+
+# ───────────────────── CROSS-SECTIONAL FEATURES ─────────────────────
+
+def add_cross_sectional_features(
+    feature_frames: dict,
+) -> dict:
     """
-    Add simple cross-sectional features per date:
-    - XS_median_ret, XS_median_vol (universe medians)
-    - XS_ret_rel, XS_vol_rel (ticker value minus median)
-    - XS_ret20_rank, XS_vol_rank (percentile ranks)
+    Add same-date cross-sectional features across the stock universe.
+
+    Features
+    --------
+    XS_median_ret:
+        Median previous return across the universe.
+
+    XS_median_vol:
+        Median historical volatility across the universe.
+
+    XS_ret_rel:
+        Stock return minus the universe median.
+
+    XS_vol_rel:
+        Stock volatility minus the universe median.
+
+    XS_ret20_rank:
+        Percentile rank of the stock's prior 20-day return.
+
+    XS_vol_rank:
+        Percentile rank of the stock's historical volatility.
     """
-    frames = []
-    for tkr, df in feat_by_tkr.items():
-        tmp = df.copy()
-        tmp["Ticker"] = tkr
-        tmp = tmp.reset_index().rename(columns={"index": "Date"})
-        frames.append(tmp)
 
-    big = pd.concat(frames, ignore_index=True)
+    combined_frames = []
 
-    # Group by date for cross-sectional stats
-    grp = big.groupby("Date", group_keys=False)
+    for ticker, dataframe in feature_frames.items():
+        local_frame = dataframe.copy()
+        local_frame["Ticker"] = ticker
 
-    big["XS_median_ret"] = grp["Return1"].transform("median")
-    big["XS_median_vol"] = grp["AnnVol"].transform("median")
+        local_frame = (
+            local_frame
+            .reset_index()
+            .rename(columns={"index": "Date"})
+        )
 
-    big["XS_ret_rel"] = big["Return1"] - big["XS_median_ret"]
-    big["XS_vol_rel"] = big["AnnVol"] - big["XS_median_vol"]
+        combined_frames.append(local_frame)
 
-    # Use PastRet20 and AnnVol for cross-sectional percentile ranks
-    def rank_pct(x: pd.Series) -> pd.Series:
-        return x.rank(method="average", pct=True)
+    combined = pd.concat(
+        combined_frames,
+        ignore_index=True,
+    )
 
-    big["XS_ret20_rank"] = grp["PastRet20"].transform(rank_pct)
-    big["XS_vol_rank"]   = grp["AnnVol"].transform(rank_pct)
+    grouped_by_date = combined.groupby(
+        "Date",
+        group_keys=False,
+    )
 
-    # Split back by ticker
-    new_feat_by_tkr = {}
-    for tkr, df_t in big.groupby("Ticker"):
-        df_local = df_t.drop(columns=["Ticker"]).set_index("Date").sort_index()
-        new_feat_by_tkr[tkr] = df_local
+    combined["XS_median_ret"] = (
+        grouped_by_date["Return1"]
+        .transform("median")
+    )
 
-    return new_feat_by_tkr
+    combined["XS_median_vol"] = (
+        grouped_by_date["AnnVol"]
+        .transform("median")
+    )
 
-# ─────────────────────── DATA PREPARATION ───────────────────
-print(f"Downloading data for {len(TICKERS)} tickers (Yahoo OHLC)…")
-raw = yf.download(TICKERS, start=START, end=END, progress=False, group_by="ticker", auto_adjust=False)
+    combined["XS_ret_rel"] = (
+        combined["Return1"]
+        - combined["XS_median_ret"]
+    )
+
+    combined["XS_vol_rel"] = (
+        combined["AnnVol"]
+        - combined["XS_median_vol"]
+    )
+
+    def percentile_rank(values: pd.Series) -> pd.Series:
+        return values.rank(
+            method="average",
+            pct=True,
+        )
+
+    combined["XS_ret20_rank"] = (
+        grouped_by_date["PastRet20"]
+        .transform(percentile_rank)
+    )
+
+    combined["XS_vol_rank"] = (
+        grouped_by_date["AnnVol"]
+        .transform(percentile_rank)
+    )
+
+    output = {}
+
+    for ticker, ticker_frame in combined.groupby("Ticker"):
+        local_frame = (
+            ticker_frame
+            .drop(columns=["Ticker"])
+            .set_index("Date")
+            .sort_index()
+        )
+
+        output[ticker] = local_frame
+
+    return output
+
+
+# ───────────────────────── DATA DOWNLOAD ─────────────────────────
+
+print(
+    f"Downloading data for {len(TICKERS)} tickers "
+    f"from Yahoo Finance..."
+)
+
+raw = yf.download(
+    TICKERS,
+    start=START,
+    end=END,
+    progress=False,
+    group_by="ticker",
+    auto_adjust=False,
+)
+
 if raw.empty:
-    raise RuntimeError("No data downloaded.")
+    raise RuntimeError(
+        "No data was downloaded from Yahoo Finance."
+    )
 
-feat_by_tkr, ohlc_by_tkr = {}, {}
-for t in TICKERS:
+
+# ───────────────────────── DATA PREPARATION ─────────────────────────
+
+feat_by_tkr = {}
+ohlc_by_tkr = {}
+
+for ticker in TICKERS:
     try:
         if isinstance(raw.columns, pd.MultiIndex):
-            close = raw[t]["Close"].dropna()
-            high  = raw[t]["High"].reindex(close.index).astype("float64")
-            low   = raw[t]["Low"].reindex(close.index).astype("float64")
-            open_ = raw[t]["Open"].reindex(close.index).astype("float64")
+            close = raw[ticker]["Close"].dropna()
+
+            open_price = (
+                raw[ticker]["Open"]
+                .reindex(close.index)
+                .astype("float64")
+            )
+
+            high = (
+                raw[ticker]["High"]
+                .reindex(close.index)
+                .astype("float64")
+            )
+
+            low = (
+                raw[ticker]["Low"]
+                .reindex(close.index)
+                .astype("float64")
+            )
+
         else:
-            # single ticker case, but here we always pass list → MultiIndex
             close = raw["Close"].dropna()
-            high  = raw["High"].reindex(close.index).astype("float64")
-            low   = raw["Low"].reindex(close.index).astype("float64")
-            open_ = raw["Open"].reindex(close.index).astype("float64")
+
+            open_price = (
+                raw["Open"]
+                .reindex(close.index)
+                .astype("float64")
+            )
+
+            high = (
+                raw["High"]
+                .reindex(close.index)
+                .astype("float64")
+            )
+
+            low = (
+                raw["Low"]
+                .reindex(close.index)
+                .astype("float64")
+            )
 
         if close.empty:
             continue
 
-        df = compute_features(close)
+        features = compute_features(close)
 
-        # Label: forward HOLD_WIN return
-        df["FwdRet"] = df["Close"].shift(-HOLD_WIN) / df["Close"] - 1.0
+        # Forward return used only to construct the classification label.
+        features["FwdRet"] = (
+            features["Close"].shift(-HOLD_WIN)
+            / features["Close"]
+            - 1.0
+        )
 
-        tgt = pd.Series(1, index=df.index)
-        tgt[df["FwdRet"] > UP_TARGET] = 2
-        tgt[df["FwdRet"] < DOWN_TARGET] = 0
-        df["Target3"] = tgt
+        # Default class:
+        #     1 = neither threshold reached at the final horizon.
+        target = pd.Series(
+            1,
+            index=features.index,
+            dtype=int,
+        )
 
-        # Drop rows with NaNs across any feature/label
-        df = df.dropna()
+        # Bullish class.
+        target.loc[
+            features["FwdRet"] > UP_TARGET
+        ] = 2
 
-        ohlc = pd.DataFrame({"Open": open_, "High": high, "Low": low, "Close": close}).reindex(df.index).dropna()
+        # Bearish class.
+        target.loc[
+            features["FwdRet"] < DOWN_TARGET
+        ] = 0
 
-        if len(df) >= TRAIN_WIN + HOLD_WIN + 1 and not ohlc.empty:
-            feat_by_tkr[t] = df
-            ohlc_by_tkr[t] = ohlc
-    except Exception:
-        continue
+        features["Target3"] = target
 
-if not feat_by_tkr:
-    raise RuntimeError("No symbol had enough history after feature prep.")
+        # Remove rows that cannot be used because of feature or label NaNs.
+        features = features.dropna()
 
-# Cross-sectional feature augmentation (on existing per-ticker DFS)
-feat_by_tkr = add_cross_sectional_features(feat_by_tkr)
+        ohlc = pd.DataFrame(
+            {
+                "Open": open_price,
+                "High": high,
+                "Low": low,
+                "Close": close,
+            }
+        )
 
-# init exposure memory AFTER we know what's tradable
-prev_exposures = {t: 0.0 for t in feat_by_tkr.keys()}
+        ohlc = (
+            ohlc
+            .reindex(features.index)
+            .dropna()
+        )
 
-# Union calendar
-master_dates = set()
-for df in feat_by_tkr.values():
-    master_dates |= set(df.index)
-dates = sorted(master_dates)
-if len(dates) < TRAIN_WIN + HOLD_WIN + 1:
-    raise RuntimeError("Not enough dates after union calendar build.")
+        enough_history = (
+            len(features)
+            >= TRAIN_WIN + HOLD_WIN + 1
+        )
 
-# ─────────────────────── PORTFOLIO BACKTEST ─────────────────
-portfolio_nav = INIT_NAV
-nav_series, step_ret_series = [], []
-feature_cols = None
+        if enough_history and not ohlc.empty:
+            feat_by_tkr[ticker] = features
+            ohlc_by_tkr[ticker] = ohlc
 
-steps = range(0, len(dates) - TRAIN_WIN - HOLD_WIN, HOLD_WIN)
-print(f"Stepping {len(list(steps))} windows on union calendar…")
-
-per_asset = {
-    k: {"wins": 0, "trades": 0, "long_wins": 0, "long_trades": 0, "short_wins": 0, "short_trades": 0}
-    for k in feat_by_tkr.keys()
-}
-time_in_market_steps, total_steps = 0, 0
-
-fee_rate_opt = OPTION_FEE_BPS / 10_000.0
-last_actions_rows, last_te, last_notes = [], None, {}
-
-for s in tqdm(steps, desc="Portfolio"):
-    tr_start, tr_end = s, s + TRAIN_WIN
-    ts_start, ts_end = tr_end, tr_end + HOLD_WIN
-    t0, te = dates[ts_start], dates[ts_end - 1]
-    total_steps += 1
-
-    # 1) Score per asset
-    scored = []
-    for tkr, df in feat_by_tkr.items():
-        try:
-            tr_slice = df.loc[dates[tr_start]:dates[tr_end - 1]]
-            ts_slice = df.loc[dates[ts_start]:dates[ts_end - 1]]
-            ohlc_ts  = ohlc_by_tkr[tkr].loc[dates[ts_start]:dates[ts_end - 1]]
-        except Exception:
-            continue
-        if len(tr_slice) != TRAIN_WIN or len(ts_slice) != HOLD_WIN or len(ohlc_ts) != HOLD_WIN:
-            continue
-
-        if feature_cols is None:
-            feature_cols = [
-                c
-                for c in tr_slice.columns
-                if c not in ("Target", "Target3", "Close", "FwdRet", "AnnVol", "MA20_raw", "MA_premium")
-            ]
-
-        # Recency weights
-        idx = np.arange(len(tr_slice), dtype=float)
-        if USE_TIME_DECAY:
-            hl = max(1.0, float(DECAY_HALF_LIFE_STEPS))
-            lam = np.log(2.0) / hl
-            w_all = np.exp(lam * (idx - idx.max()))
-        else:
-            w_all = np.ones(len(tr_slice), dtype=float)
-
-        X_all = tr_slice[feature_cols].values
-        y_all = tr_slice["Target3"].values.astype(int)
-
-        split_idx = max(10, int((1.0 - CALIB_FRAC) * len(tr_slice)))
-        X_fit, y_fit = X_all[:split_idx], y_all[:split_idx]
-        X_cal, y_cal = X_all[split_idx:], y_all[split_idx:]
-        w_fit, w_cal = w_all[:split_idx], w_all[split_idx:]
-
-        if np.unique(y_fit).size < 2:
-            p_up, p_down = 1.0 / 3.0, 1.0 / 3.0
-        else:
-            base = make_rf()
-            try:
-                base.fit(X_fit, y_fit, sample_weight=w_fit)
-            except TypeError:
-                base.fit(X_fit, y_fit)
-
-            model = (
-                calibrate_prefit(base, X_cal, y_cal, sample_weight=w_cal, method="sigmoid")
-                if len(X_cal) >= 20 and np.unique(y_cal).size >= 2
-                else base
+    except Exception as error:
+        if VERBOSE:
+            print(
+                f"Skipping {ticker} because data preparation failed: "
+                f"{error}"
             )
 
-            proba = model.predict_proba(ts_slice[feature_cols].iloc[0:1])[0]
-            cls = getattr(model, "classes_", None)
-            prob_map = {int(c): float(p) for c, p in zip(cls, proba)} if cls is not None else {}
-            eps = 1e-6
-            p_down = np.clip(prob_map.get(0, eps), *CLIP_PROB)
-            p_up = np.clip(prob_map.get(2, eps), *CLIP_PROB)
 
-        scored.append((tkr, float(p_up), float(p_down), ts_slice, ohlc_ts))
+if not feat_by_tkr:
+    raise RuntimeError(
+        "No stock had enough usable history after feature preparation."
+    )
+
+
+# Add universe-relative features after individual feature construction.
+feat_by_tkr = add_cross_sectional_features(
+    feat_by_tkr
+)
+
+
+# Store each stock's previous exposure so exposure changes can be limited.
+prev_exposures = {
+    ticker: 0.0
+    for ticker in feat_by_tkr
+}
+
+
+# Build a combined trading calendar.
+master_dates = set()
+
+for dataframe in feat_by_tkr.values():
+    master_dates.update(dataframe.index)
+
+dates = sorted(master_dates)
+
+if len(dates) < TRAIN_WIN + HOLD_WIN + 1:
+    raise RuntimeError(
+        "Not enough dates remained after constructing the master calendar."
+    )
+
+
+# ───────────────────────── BACKTEST STATE ─────────────────────────
+
+portfolio_nav = INIT_NAV
+
+nav_series = []
+step_ret_series = []
+
+feature_cols = None
+
+# Advance by one full holding window after each rebalance.
+steps = list(
+    range(
+        0,
+        len(dates) - TRAIN_WIN - HOLD_WIN,
+        HOLD_WIN,
+    )
+)
+
+print(
+    f"Stepping through {len(steps)} rolling windows..."
+)
+
+
+# Per-stock performance statistics.
+per_asset = {
+    ticker: {
+        "wins": 0,
+        "trades": 0,
+        "call_wins": 0,
+        "call_trades": 0,
+        "put_wins": 0,
+        "put_trades": 0,
+        "target_hits": 0,
+    }
+    for ticker in feat_by_tkr
+}
+
+
+time_in_market_steps = 0
+total_steps = 0
+
+fee_rate_opt = OPTION_FEE_BPS / 10_000.0
+
+last_actions_rows = []
+last_te = None
+last_notes = {}
+
+
+# ───────────────────────── PORTFOLIO BACKTEST ─────────────────────────
+
+for step_start in tqdm(
+    steps,
+    desc="Portfolio",
+):
+    training_start = step_start
+    training_end = step_start + TRAIN_WIN
+
+    testing_start = training_end
+    testing_end = training_end + HOLD_WIN
+
+    trade_start_date = dates[testing_start]
+    trade_end_date = dates[testing_end - 1]
+
+    total_steps += 1
+
+    # ───────────────────── 1. SCORE EACH STOCK ─────────────────────
+
+    scored = []
+
+    for ticker, dataframe in feat_by_tkr.items():
+        try:
+            training_slice = dataframe.loc[
+                dates[training_start]:
+                dates[training_end - 1]
+            ]
+
+            testing_slice = dataframe.loc[
+                dates[testing_start]:
+                dates[testing_end - 1]
+            ]
+
+            testing_ohlc = ohlc_by_tkr[ticker].loc[
+                dates[testing_start]:
+                dates[testing_end - 1]
+            ]
+
+        except Exception:
+            continue
+
+        # Require complete windows for this stock.
+        if (
+            len(training_slice) != TRAIN_WIN
+            or len(testing_slice) != HOLD_WIN
+            or len(testing_ohlc) != HOLD_WIN
+        ):
+            continue
+
+        # Establish the model feature list once.
+        if feature_cols is None:
+            excluded_columns = {
+                "Target",
+                "Target3",
+                "Close",
+                "FwdRet",
+                "AnnVol",
+                "MA20_raw",
+                "MA_premium",
+            }
+
+            feature_cols = [
+                column
+                for column in training_slice.columns
+                if column not in excluded_columns
+            ]
+
+        # Construct recency weights.
+        observation_numbers = np.arange(
+            len(training_slice),
+            dtype=float,
+        )
+
+        if USE_TIME_DECAY:
+            half_life = max(
+                1.0,
+                float(DECAY_HALF_LIFE_STEPS),
+            )
+
+            decay_rate = np.log(2.0) / half_life
+
+            sample_weights = np.exp(
+                decay_rate
+                * (
+                    observation_numbers
+                    - observation_numbers.max()
+                )
+            )
+
+        else:
+            sample_weights = np.ones(
+                len(training_slice),
+                dtype=float,
+            )
+
+        X_all = training_slice[feature_cols].values
+        y_all = (
+            training_slice["Target3"]
+            .values
+            .astype(int)
+        )
+
+        # Preserve the most recent portion of the training window for
+        # probability calibration.
+        split_index = max(
+            10,
+            int(
+                (1.0 - CALIB_FRAC)
+                * len(training_slice)
+            ),
+        )
+
+        X_fit = X_all[:split_index]
+        y_fit = y_all[:split_index]
+
+        X_cal = X_all[split_index:]
+        y_cal = y_all[split_index:]
+
+        weights_fit = sample_weights[:split_index]
+        weights_cal = sample_weights[split_index:]
+
+        if np.unique(y_fit).size < 2:
+            # A classifier cannot meaningfully learn direction when the
+            # training sample contains only one class.
+            probability_up = 1.0 / 3.0
+            probability_down = 1.0 / 3.0
+
+        else:
+            base_model = make_rf()
+
+            try:
+                base_model.fit(
+                    X_fit,
+                    y_fit,
+                    sample_weight=weights_fit,
+                )
+            except TypeError:
+                base_model.fit(
+                    X_fit,
+                    y_fit,
+                )
+
+            if (
+                len(X_cal) >= 20
+                and np.unique(y_cal).size >= 2
+            ):
+                model = calibrate_prefit(
+                    base_model,
+                    X_cal,
+                    y_cal,
+                    sample_weight=weights_cal,
+                    method="sigmoid",
+                )
+            else:
+                model = base_model
+
+            # Predict using the first feature row in the holding window.
+            probability_array = model.predict_proba(
+                testing_slice[feature_cols].iloc[0:1]
+            )[0]
+
+            model_classes = getattr(
+                model,
+                "classes_",
+                None,
+            )
+
+            if model_classes is None:
+                probability_map = {}
+            else:
+                probability_map = {
+                    int(class_label): float(probability)
+                    for class_label, probability
+                    in zip(
+                        model_classes,
+                        probability_array,
+                    )
+                }
+
+            epsilon = 1e-6
+
+            probability_down = float(
+                np.clip(
+                    probability_map.get(0, epsilon),
+                    *CLIP_PROB,
+                )
+            )
+
+            probability_up = float(
+                np.clip(
+                    probability_map.get(2, epsilon),
+                    *CLIP_PROB,
+                )
+            )
+
+        scored.append(
+            (
+                ticker,
+                probability_up,
+                probability_down,
+                testing_slice,
+                testing_ohlc,
+            )
+        )
 
     if not scored:
         continue
 
-    # 2) Top-N by conviction
-    k = min(TOP_N_TRADE, len(scored))
-    top = sorted(scored, key=lambda x: abs(x[1] - x[2]), reverse=True)[:k]
 
-    # 3) Vol-targeted, conviction-aware sizing -> exposure ∈ [-MAX,+MAX]
-    exposures = []
-    for tkr, p_up, p_down, ts_slice, ohlc_ts in top:
-        ann_vol = float(ts_slice["AnnVol"].iloc[0]) if "AnnVol" in ts_slice.columns else np.nan
-        raw_dir = p_up - p_down
+    # ───────────────────── 2. SELECT TOP CONVICTIONS ─────────────────────
 
-        if abs(raw_dir) < NEUTRAL_GAP:
-            direction, strength = 0, 0.0
+    selection_count = min(
+        TOP_N_TRADE,
+        len(scored),
+    )
+
+    top_selections = sorted(
+        scored,
+        key=lambda row: abs(
+            row[1] - row[2]
+        ),
+        reverse=True,
+    )[:selection_count]
+
+
+    # ───────────────────── 3. DETERMINE EXPOSURES ─────────────────────
+
+    proposed_exposures = []
+
+    for (
+        ticker,
+        probability_up,
+        probability_down,
+        testing_slice,
+        testing_ohlc,
+    ) in top_selections:
+
+        if "AnnVol" in testing_slice.columns:
+            annualized_volatility = float(
+                testing_slice["AnnVol"].iloc[0]
+            )
         else:
-            direction = int(np.sign(raw_dir))
-            strength = min(1.0, abs(raw_dir) / 0.5)
+            annualized_volatility = np.nan
 
-        if np.isnan(ann_vol) or ann_vol <= 1e-8 or direction == 0:
-            net_exp = 0.0
+        directional_probability = (
+            probability_up
+            - probability_down
+        )
+
+        if abs(directional_probability) < NEUTRAL_GAP:
+            direction = 0
+            strength = 0.0
         else:
-            vol_den = ann_vol
-            if ann_vol > VOL_GOV_CEIL:
-                vol_den = ann_vol * (ann_vol / VOL_GOV_CEIL)
-            risk_scale = TARGET_ANN_VOL_PER_TRADE / vol_den
-            strength_boost = 0.5 + 0.5 * strength
-            raw = direction * risk_scale * strength_boost
-            net_exp = float(np.clip(raw, -MAX_ABS_EXPOSURE, MAX_ABS_EXPOSURE))
+            direction = int(
+                np.sign(directional_probability)
+            )
 
-        prev = prev_exposures.get(tkr, 0.0)
-        delta = np.clip(net_exp - prev, -MAX_ABS_EXPOSURE_CHANGE, MAX_ABS_EXPOSURE_CHANGE)
-        net_exp = prev + delta
+            strength = min(
+                1.0,
+                abs(directional_probability) / 0.5,
+            )
 
-        exposures.append((tkr, p_up, p_down, ts_slice, ohlc_ts, net_exp))
+        if (
+            np.isnan(annualized_volatility)
+            or annualized_volatility <= 1e-8
+            or direction == 0
+        ):
+            desired_exposure = 0.0
 
-    # 4) Premium budget caps (per-trade & portfolio)
-    active_count = max(1, sum(1 for *_x, ne in exposures if abs(ne) > 0))
-    capital_per = portfolio_nav / active_count
-    premium_base = capital_per * PREMIUM_BUDGET_FRAC
+        else:
+            volatility_denominator = annualized_volatility
 
-    clamped = []
-    premium_sum = 0.0
-    for (tkr, pu, pdn, ts, ohlc, ne) in exposures:
-        # intended premium spend scales with |exposure|
-        intended_prem = premium_base * abs(ne)
-        per_trade_cap = MAX_PREMIUM_PER_TRADE * portfolio_nav
-        prem = min(intended_prem, per_trade_cap)
-        clamped.append((tkr, pu, pdn, ts, ohlc, ne, prem))
-        premium_sum += prem
+            if annualized_volatility > VOL_GOV_CEIL:
+                volatility_denominator = (
+                    annualized_volatility
+                    * (
+                        annualized_volatility
+                        / VOL_GOV_CEIL
+                    )
+                )
 
-    cap_prem = PORTFOLIO_PREMIUM_CAP * portfolio_nav
-    if premium_sum > cap_prem and premium_sum > 0:
-        scale = cap_prem / premium_sum
-        exposures2 = []
-        for (tkr, pu, pdn, ts, ohlc, ne, prem) in clamped:
-            exposures2.append((tkr, pu, pdn, ts, ohlc, ne, prem * scale))
-        exposures = exposures2
-        premium_sum = cap_prem
+            risk_scale = (
+                TARGET_ANN_VOL_PER_TRADE
+                / volatility_denominator
+            )
+
+            strength_boost = (
+                0.5
+                + 0.5 * strength
+            )
+
+            raw_exposure = (
+                direction
+                * risk_scale
+                * strength_boost
+            )
+
+            desired_exposure = float(
+                np.clip(
+                    raw_exposure,
+                    -MAX_ABS_EXPOSURE,
+                    MAX_ABS_EXPOSURE,
+                )
+            )
+
+        previous_exposure = prev_exposures.get(
+            ticker,
+            0.0,
+        )
+
+        exposure_change = np.clip(
+            desired_exposure - previous_exposure,
+            -MAX_ABS_EXPOSURE_CHANGE,
+            MAX_ABS_EXPOSURE_CHANGE,
+        )
+
+        final_exposure = (
+            previous_exposure
+            + exposure_change
+        )
+
+        proposed_exposures.append(
+            (
+                ticker,
+                probability_up,
+                probability_down,
+                testing_slice,
+                testing_ohlc,
+                final_exposure,
+            )
+        )
+
+
+    # ───────────────────── 4. ASSIGN PREMIUM BUDGETS ─────────────────────
+
+    active_count = max(
+        1,
+        sum(
+            1
+            for (
+                _ticker,
+                _probability_up,
+                _probability_down,
+                _testing_slice,
+                _testing_ohlc,
+                exposure,
+            ) in proposed_exposures
+            if abs(exposure) > 0
+        ),
+    )
+
+    capital_per_position = (
+        portfolio_nav
+        / active_count
+    )
+
+    base_premium_budget = (
+        capital_per_position
+        * PREMIUM_BUDGET_FRAC
+    )
+
+    budgeted_exposures = []
+    total_intended_premium = 0.0
+
+    for (
+        ticker,
+        probability_up,
+        probability_down,
+        testing_slice,
+        testing_ohlc,
+        exposure,
+    ) in proposed_exposures:
+
+        intended_premium = (
+            base_premium_budget
+            * abs(exposure)
+        )
+
+        single_trade_cap = (
+            MAX_PREMIUM_PER_TRADE
+            * portfolio_nav
+        )
+
+        premium_budget = min(
+            intended_premium,
+            single_trade_cap,
+        )
+
+        budgeted_exposures.append(
+            (
+                ticker,
+                probability_up,
+                probability_down,
+                testing_slice,
+                testing_ohlc,
+                exposure,
+                premium_budget,
+            )
+        )
+
+        total_intended_premium += premium_budget
+
+    portfolio_premium_limit = (
+        PORTFOLIO_PREMIUM_CAP
+        * portfolio_nav
+    )
+
+    if (
+        total_intended_premium
+        > portfolio_premium_limit
+        and total_intended_premium > 0
+    ):
+        budget_scale = (
+            portfolio_premium_limit
+            / total_intended_premium
+        )
+
+        exposures = []
+
+        for (
+            ticker,
+            probability_up,
+            probability_down,
+            testing_slice,
+            testing_ohlc,
+            exposure,
+            premium_budget,
+        ) in budgeted_exposures:
+
+            exposures.append(
+                (
+                    ticker,
+                    probability_up,
+                    probability_down,
+                    testing_slice,
+                    testing_ohlc,
+                    exposure,
+                    premium_budget * budget_scale,
+                )
+            )
+
+        total_intended_premium = portfolio_premium_limit
+
     else:
-        exposures = clamped
+        exposures = budgeted_exposures
 
-    # remember final exposures for next step
-    for (tkr, *_rest, ne, _prem) in exposures:
-        prev_exposures[tkr] = ne
+    # Store the final directional exposures for the next rolling step.
+    for (
+        ticker,
+        _probability_up,
+        _probability_down,
+        _testing_slice,
+        _testing_ohlc,
+        exposure,
+        _premium_budget,
+    ) in exposures:
+        prev_exposures[ticker] = exposure
 
     if LOG_BUDGETS and VERBOSE:
         print(
-            f"  Premium deployed/NAV: {premium_sum/portfolio_nav:.2f}×  "
-            f"(per-trade cap={MAX_PREMIUM_PER_TRADE:.2f}× NAV, portfolio cap={PORTFOLIO_PREMIUM_CAP:.2f}× NAV)"
+            "  Premium deployed/NAV: "
+            f"{total_intended_premium / portfolio_nav:.2f}×  "
+            f"(per-trade cap={MAX_PREMIUM_PER_TRADE:.2f}× NAV, "
+            f"portfolio cap={PORTFOLIO_PREMIUM_CAP:.2f}× NAV)"
         )
 
-    # 5) Option PnL (Black–Scholes entry/exit)
+
+    # ───────────────────── 5. SIMULATE OPTION TRADES ─────────────────────
+
     step_pnl_sum = 0.0
-    nonzero_exps = 0
+    nonzero_positions = 0
+    actual_premium_deployed = 0.0
 
     todays_map = {
-        tkr: {"Action": "Flat", "ExposureFrac": 0.0, "PremiumUSD": 0.0, "Entry": np.nan, "Strike": np.nan}
-        for (tkr, *_rest) in scored
+        ticker: {
+            "Action": "Flat",
+            "ExposureFrac": 0.0,
+            "PremiumUSD": 0.0,
+            "Entry": np.nan,
+            "Strike": np.nan,
+            "TargetPrice": np.nan,
+            "TargetHit": False,
+            "ExitDate": pd.NaT,
+            "ExitUnderlying": np.nan,
+            "EntryOptionPrice": np.nan,
+            "ExitOptionPrice": np.nan,
+            "Contracts": 0.0,
+            "PnL": 0.0,
+        }
+        for (
+            ticker,
+            _probability_up,
+            _probability_down,
+            _testing_slice,
+            _testing_ohlc,
+        ) in scored
     }
 
-    for tkr, p_up, p_down, ts_slice, ohlc_ts, net_exp, prem_budget in exposures:
-        pos_dir = int(np.sign(net_exp))
-        if pos_dir == 0 or prem_budget <= 0:
-            S0_tmp = float(ohlc_ts["Open"].iloc[0])
-            todays_map[tkr] = {
-                "Action": "Flat",
-                "ExposureFrac": 0.0,
-                "PremiumUSD": 0.0,
-                "Entry": S0_tmp,
-                "Strike": np.nan,
-            }
-            continue
-        nonzero_exps += 1
+    for (
+        ticker,
+        probability_up,
+        probability_down,
+        testing_slice,
+        testing_ohlc,
+        exposure,
+        premium_budget,
+    ) in exposures:
 
-        S0 = float(ohlc_ts["Open"].iloc[0])
-        Se = float(ohlc_ts["Close"].iloc[-1])
+        position_direction = int(
+            np.sign(exposure)
+        )
 
-        # time to expiry in years (approx: HOLD_WIN trading days)
-        T = HOLD_WIN / ANNUAL_BARS
+        entry_stock_price = float(
+            testing_ohlc["Open"].iloc[0]
+        )
 
-        # IV estimate from rolling HV at start
-        sigma0 = float(ts_slice["AnnVol"].iloc[0])
-        sigma0 = max(sigma0, 1e-6)
-
-        # ATM strike
-        K = S0
-
-        is_call = pos_dir > 0
-        price_entry = _bs_price(S0, K, T, sigma0, r=RISK_FREE_RATE, q=DIV_YIELD, is_call=is_call)
-
-        # contracts to match premium budget
-        contracts = prem_budget / max(price_entry * OPTION_MULTIPLIER, 1e-12)
-        contracts = float(np.floor(contracts * 1000) / 1000.0)  # granularity (optional)
-
-        # If entry price is effectively zero or no contracts, skip
-        if contracts <= 0 or price_entry <= 0:
-            todays_map[tkr] = {
-                "Action": "Flat",
-                "ExposureFrac": 0.0,
-                "PremiumUSD": 0.0,
-                "Entry": S0,
-                "Strike": K,
-            }
+        if (
+            position_direction == 0
+            or premium_budget <= 0
+        ):
+            todays_map[ticker]["Entry"] = entry_stock_price
             continue
 
-        # Exit pricing
-        if STICKY_VOL:
-            sigma_exit = sigma0
+        nonzero_positions += 1
+
+        # Positive exposure buys a call.
+        # Negative exposure buys a put.
+        is_call = position_direction > 0
+
+        # Options remain ATM at entry.
+        strike = entry_stock_price
+
+        # Calls exit after a +10% underlying move.
+        #
+        # Puts exit after a -10% underlying move.
+        if is_call:
+            target_stock_price = (
+                entry_stock_price
+                * (
+                    1.0
+                    + OPTION_EXIT_TARGET_PCT
+                )
+            )
         else:
-            sigma_exit = float(ts_slice["AnnVol"].iloc[-1])
-            sigma_exit = max(sigma_exit, 1e-6)
+            target_stock_price = (
+                entry_stock_price
+                * (
+                    1.0
+                    - OPTION_EXIT_TARGET_PCT
+                )
+            )
 
-        price_exit = _bs_price(
-            Se, K, T=1e-6, sigma=sigma_exit, r=RISK_FREE_RATE, q=DIV_YIELD, is_call=is_call
-        )  # tiny T at exit
+        # Initial option time to expiry.
+        initial_time_to_expiry = (
+            HOLD_WIN
+            / ANNUAL_BARS
+        )
 
-        # Fees on premium (entry + exit)
-        fees = (price_entry + price_exit) * OPTION_MULTIPLIER * contracts * fee_rate_opt
+        # Entry volatility uses the historical volatility estimate that
+        # was available at the beginning of the holding window.
+        entry_volatility = float(
+            testing_slice["AnnVol"].iloc[0]
+        )
 
-        pnl = (price_exit - price_entry) * OPTION_MULTIPLIER * contracts - fees
-        step_pnl_sum += pnl
+        entry_volatility = max(
+            entry_volatility,
+            1e-6,
+        )
 
-        todays_map[tkr] = {
-            "Action": ("Call" if is_call else "Put"),
-            "ExposureFrac": float(net_exp),
-            "PremiumUSD": float(price_entry * OPTION_MULTIPLIER * contracts),
-            "Entry": float(S0),
-            "Strike": float(K),
+        entry_option_price = _bs_price(
+            S=entry_stock_price,
+            K=strike,
+            T=initial_time_to_expiry,
+            sigma=entry_volatility,
+            r=RISK_FREE_RATE,
+            q=DIV_YIELD,
+            is_call=is_call,
+        )
+
+        # Convert the dollar premium budget into option contracts.
+        raw_contracts = (
+            premium_budget
+            / max(
+                entry_option_price
+                * OPTION_MULTIPLIER,
+                1e-12,
+            )
+        )
+
+        # Preserve the original fractional-contract assumption.
+        contracts = float(
+            np.floor(raw_contracts * 1000.0)
+            / 1000.0
+        )
+
+        if (
+            contracts <= 0
+            or entry_option_price <= 0
+        ):
+            todays_map[ticker].update(
+                {
+                    "Entry": entry_stock_price,
+                    "Strike": strike,
+                    "TargetPrice": target_stock_price,
+                }
+            )
+            continue
+
+        actual_entry_premium = (
+            entry_option_price
+            * OPTION_MULTIPLIER
+            * contracts
+        )
+
+        actual_premium_deployed += actual_entry_premium
+
+        # ───────────────── EARLY TARGET DETECTION ─────────────────
+
+        target_was_hit = False
+        exit_bar_index = len(testing_ohlc) - 1
+
+        if SELL_AT_TARGET:
+            if is_call:
+                # A call target is reached when the daily high is at least
+                # 10% above the entry stock price.
+                target_hit_mask = (
+                    testing_ohlc["High"]
+                    .to_numpy(dtype=float)
+                    >= target_stock_price
+                )
+            else:
+                # A put target is reached when the daily low is at least
+                # 10% below the entry stock price.
+                target_hit_mask = (
+                    testing_ohlc["Low"]
+                    .to_numpy(dtype=float)
+                    <= target_stock_price
+                )
+
+            target_hit_indices = np.flatnonzero(
+                target_hit_mask
+            )
+
+            if len(target_hit_indices) > 0:
+                exit_bar_index = int(
+                    target_hit_indices[0]
+                )
+
+                target_was_hit = True
+
+        exit_date = testing_ohlc.index[
+            exit_bar_index
+        ]
+
+        if target_was_hit:
+            # Use exactly the trigger price rather than the day's close.
+            #
+            # This avoids assuming access to favorable price movement after
+            # the target was reached.
+            exit_stock_price = target_stock_price
+
+            elapsed_bars = exit_bar_index + 1
+
+            remaining_bars = max(
+                HOLD_WIN - elapsed_bars,
+                0,
+            )
+
+            remaining_time_to_expiry = max(
+                remaining_bars / ANNUAL_BARS,
+                1e-6,
+            )
+
+        else:
+            # If no target is reached, hold until the final close.
+            exit_stock_price = float(
+                testing_ohlc["Close"].iloc[-1]
+            )
+
+            remaining_time_to_expiry = 1e-6
+
+        # Determine the exit volatility assumption.
+        if STICKY_VOL:
+            exit_volatility = entry_volatility
+        else:
+            exit_volatility = float(
+                testing_slice["AnnVol"].iloc[
+                    exit_bar_index
+                ]
+            )
+
+            exit_volatility = max(
+                exit_volatility,
+                1e-6,
+            )
+
+        # Value the option when it is sold.
+        exit_option_price = _bs_price(
+            S=exit_stock_price,
+            K=strike,
+            T=remaining_time_to_expiry,
+            sigma=exit_volatility,
+            r=RISK_FREE_RATE,
+            q=DIV_YIELD,
+            is_call=is_call,
+        )
+
+        # Fees are charged on both the entry and exit option premiums.
+        fees = (
+            (
+                entry_option_price
+                + exit_option_price
+            )
+            * OPTION_MULTIPLIER
+            * contracts
+            * fee_rate_opt
+        )
+
+        trade_pnl = (
+            (
+                exit_option_price
+                - entry_option_price
+            )
+            * OPTION_MULTIPLIER
+            * contracts
+            - fees
+        )
+
+        step_pnl_sum += trade_pnl
+
+        todays_map[ticker] = {
+            "Action": (
+                "Call"
+                if is_call
+                else "Put"
+            ),
+            "ExposureFrac": float(exposure),
+            "PremiumUSD": float(actual_entry_premium),
+            "Entry": float(entry_stock_price),
+            "Strike": float(strike),
+            "TargetPrice": float(target_stock_price),
+            "TargetHit": bool(target_was_hit),
+            "ExitDate": exit_date,
+            "ExitUnderlying": float(exit_stock_price),
+            "EntryOptionPrice": float(entry_option_price),
+            "ExitOptionPrice": float(exit_option_price),
+            "Contracts": float(contracts),
+            "PnL": float(trade_pnl),
         }
 
-        # tracking stats
-        d = per_asset[tkr]
-        d["trades"] += 1
-        if is_call:
-            d["long_trades"] += 1
-        else:
-            d["short_trades"] += 1
-        if pnl > 0:
-            d["wins"] += 1
-            if is_call:
-                d["long_wins"] += 1
-            else:
-                d["short_wins"] += 1
+        # Update per-stock statistics.
+        asset_stats = per_asset[ticker]
 
-    time_in_market_steps += 1 if nonzero_exps > 0 else 0
+        asset_stats["trades"] += 1
+
+        if is_call:
+            asset_stats["call_trades"] += 1
+        else:
+            asset_stats["put_trades"] += 1
+
+        if target_was_hit:
+            asset_stats["target_hits"] += 1
+
+        if trade_pnl > 0:
+            asset_stats["wins"] += 1
+
+            if is_call:
+                asset_stats["call_wins"] += 1
+            else:
+                asset_stats["put_wins"] += 1
+
+
+    # ───────────────────── 6. UPDATE PORTFOLIO NAV ─────────────────────
+
+    if nonzero_positions > 0:
+        time_in_market_steps += 1
 
     old_nav = portfolio_nav
-    portfolio_nav = max(0.01 * INIT_NAV, portfolio_nav + step_pnl_sum)
-    nav_series.append((te, portfolio_nav))
-    step_ret_series.append((te, (portfolio_nav - old_nav) / max(old_nav, 1e-12)))
+
+    portfolio_nav = max(
+        0.01 * INIT_NAV,
+        portfolio_nav + step_pnl_sum,
+    )
+
+    step_return = (
+        portfolio_nav - old_nav
+    ) / max(
+        old_nav,
+        1e-12,
+    )
+
+    nav_series.append(
+        (
+            trade_end_date,
+            portfolio_nav,
+        )
+    )
+
+    step_ret_series.append(
+        (
+            trade_end_date,
+            step_return,
+        )
+    )
 
     if VERBOSE:
-        prem_turnover = premium_sum / max(portfolio_nav, 1e-12)
-        print(
-            f"[{te.date()}] NAV=${portfolio_nav:,.2f}  StepPnL={step_pnl_sum:+.2f}  Traded={nonzero_exps}  "
-            f"Premium≈{prem_turnover:.2f}× NAV"
+        premium_to_nav = (
+            actual_premium_deployed
+            / max(old_nav, 1e-12)
         )
 
-    last_actions_rows = []
-    for tkr in sorted(todays_map.keys()):
-        r = todays_map[tkr]
-        last_actions_rows.append(
-            (tkr, r["Action"], r["ExposureFrac"], r["PremiumUSD"], r["Entry"], r["Strike"])
+        print(
+            f"[{trade_end_date.date()}] "
+            f"NAV=${portfolio_nav:,.2f}  "
+            f"StepPnL={step_pnl_sum:+,.2f}  "
+            f"Traded={nonzero_positions}  "
+            f"Premium={premium_to_nav:.2f}× NAV"
         )
-    last_te = te
+
+    # Preserve the final window's simulated trades for display.
+    last_actions_rows = []
+
+    for ticker in sorted(todays_map):
+        row = todays_map[ticker]
+
+        last_actions_rows.append(
+            (
+                ticker,
+                row["Action"],
+                row["ExposureFrac"],
+                row["PremiumUSD"],
+                row["Entry"],
+                row["Strike"],
+                row["TargetPrice"],
+                row["TargetHit"],
+                row["ExitDate"],
+                row["ExitUnderlying"],
+                row["EntryOptionPrice"],
+                row["ExitOptionPrice"],
+                row["Contracts"],
+                row["PnL"],
+            )
+        )
+
+    last_te = trade_end_date
+
     last_notes = {
         "PortfolioNAV": portfolio_nav,
-        "PremiumToNAV": (premium_sum / max(portfolio_nav, 1e-12)),
+        "ActualPremiumToNAV": (
+            actual_premium_deployed
+            / max(old_nav, 1e-12)
+        ),
         "PerTradePremiumCap": MAX_PREMIUM_PER_TRADE,
         "PortfolioPremiumCap": PORTFOLIO_PREMIUM_CAP,
         "StickyVol": STICKY_VOL,
+        "ExitTargetPct": OPTION_EXIT_TARGET_PCT,
     }
 
+
 # ───────────────────────── RESULTS ─────────────────────────
-nav_df = pd.DataFrame(nav_series, columns=["Date", "NAV"]).set_index("Date").sort_index()
-ret_df = pd.DataFrame(step_ret_series, columns=["Date", "StepRet"]).set_index("Date").sort_index()
+
+nav_df = (
+    pd.DataFrame(
+        nav_series,
+        columns=["Date", "NAV"],
+    )
+    .set_index("Date")
+    .sort_index()
+)
+
+ret_df = (
+    pd.DataFrame(
+        step_ret_series,
+        columns=["Date", "StepRet"],
+    )
+    .set_index("Date")
+    .sort_index()
+)
+
 
 if nav_df.empty:
-    print("No portfolio NAV produced. Check data coverage and window sizes.")
+    print(
+        "\nNo portfolio NAV was produced. "
+        "Check the data coverage and window sizes."
+    )
+
 else:
-    final_nav = float(nav_df["NAV"].iloc[-1])
-    mdd = max_drawdown(nav_df["NAV"])
-    years = (nav_df.index[-1] - nav_df.index[0]).days / 365.25
-    cagr = (final_nav / INIT_NAV) ** (1 / years) - 1 if years > 0 else np.nan
+    final_nav = float(
+        nav_df["NAV"].iloc[-1]
+    )
 
-    steps_per_year = ANNUAL_BARS / HOLD_WIN
-    sharpe = ann_sharpe(ret_df["StepRet"], steps_per_year)
-    sortino = ann_sortino(ret_df["StepRet"], steps_per_year)
-    tim = time_in_market_steps / max(1, total_steps)
+    maximum_drawdown = max_drawdown(
+        nav_df["NAV"]
+    )
 
-    print("\n=== PORTFOLIO RESULTS (Equity Options, ATM Calls/Puts, BS Pricing) ===")
-    print(f"Universe size: {len(TICKERS)} | Top-N per step: {TOP_N_TRADE} | Steps: {len(nav_df):,}")
-    print(f"FINAL NAV: ${final_nav:,.2f}  ({final_nav/INIT_NAV:.2f}×)")
-    print(f"CAGR: {cagr:.2%} | Max Drawdown: {mdd:.1%} | Sharpe: {sharpe:.2f} | Sortino: {sortino:.2f}")
-    print(f"Time in market (steps with premium deployed): {tim:.1%}")
+    elapsed_years = (
+        nav_df.index[-1]
+        - nav_df.index[0]
+    ).days / 365.25
 
-    rows = []
-    for tkr, d in per_asset.items():
-        tr = d["trades"]
-        lw = d["long_wins"]
-        lt = d["long_trades"]
-        sw = d["short_wins"]
-        st = d["short_trades"]
-        hr_all = (d["wins"] / tr) if tr > 0 else np.nan
-        hr_long = (lw / lt) if lt > 0 else np.nan
-        hr_short = (sw / st) if st > 0 else np.nan
-        rows.append((tkr, tr, hr_all, lt, hr_long, st, hr_short))
+    if elapsed_years > 0:
+        cagr = (
+            final_nav / INIT_NAV
+        ) ** (
+            1.0 / elapsed_years
+        ) - 1.0
+    else:
+        cagr = np.nan
+
+    steps_per_year = (
+        ANNUAL_BARS
+        / HOLD_WIN
+    )
+
+    sharpe = ann_sharpe(
+        ret_df["StepRet"],
+        steps_per_year,
+    )
+
+    sortino = ann_sortino(
+        ret_df["StepRet"],
+        steps_per_year,
+    )
+
+    time_in_market = (
+        time_in_market_steps
+        / max(1, total_steps)
+    )
+
+    print(
+        "\n"
+        "=== PORTFOLIO RESULTS "
+        "(ATM CALLS/PUTS, 10% UNDERLYING EXIT TARGET) ==="
+    )
+
+    print(
+        f"Universe size: {len(TICKERS)} | "
+        f"Top-N per step: {TOP_N_TRADE} | "
+        f"Steps: {len(nav_df):,}"
+    )
+
+    print(
+        f"Final NAV: ${final_nav:,.2f} "
+        f"({final_nav / INIT_NAV:.2f}×)"
+    )
+
+    print(
+        f"CAGR: {cagr:.2%} | "
+        f"Max Drawdown: {maximum_drawdown:.1%} | "
+        f"Sharpe: {sharpe:.2f} | "
+        f"Sortino: {sortino:.2f}"
+    )
+
+    print(
+        "Time in market "
+        f"(steps with premium deployed): {time_in_market:.1%}"
+    )
+
+
+    # ───────────────────── PER-ASSET RESULTS ─────────────────────
+
+    asset_result_rows = []
+
+    for ticker, stats in per_asset.items():
+        total_trades = stats["trades"]
+
+        call_trades = stats["call_trades"]
+        put_trades = stats["put_trades"]
+
+        overall_hit_rate = (
+            stats["wins"] / total_trades
+            if total_trades > 0
+            else np.nan
+        )
+
+        call_hit_rate = (
+            stats["call_wins"] / call_trades
+            if call_trades > 0
+            else np.nan
+        )
+
+        put_hit_rate = (
+            stats["put_wins"] / put_trades
+            if put_trades > 0
+            else np.nan
+        )
+
+        target_hit_rate = (
+            stats["target_hits"] / total_trades
+            if total_trades > 0
+            else np.nan
+        )
+
+        asset_result_rows.append(
+            (
+                ticker,
+                total_trades,
+                overall_hit_rate,
+                call_trades,
+                call_hit_rate,
+                put_trades,
+                put_hit_rate,
+                stats["target_hits"],
+                target_hit_rate,
+            )
+        )
+
     hit_df = (
         pd.DataFrame(
-            rows,
+            asset_result_rows,
             columns=[
                 "Ticker",
                 "Trades",
@@ -693,54 +1930,156 @@ else:
                 "HitRate_Call",
                 "PutTrades",
                 "HitRate_Put",
+                "TargetHits",
+                "TargetHitRate",
             ],
         )
-        .sort_values("HitRate_All", ascending=False)
+        .sort_values(
+            "HitRate_All",
+            ascending=False,
+        )
     )
 
-    print("\nPer-asset hit rates:")
-    if not hit_df.empty:
-        fmt = {
-            "HitRate_All": lambda x: f"{x:.2%}" if pd.notnull(x) else "NA",
-            "HitRate_Call": lambda x: f"{x:.2%}" if pd.notnull(x) else "NA",
-            "HitRate_Put": lambda x: f"{x:.2%}" if pd.notnull(x) else "NA",
-        }
-        print(hit_df.to_string(index=False, formatters=fmt))
-    else:
-        print("No trades.")
-
-    print("\nSample NAV (every 5 steps):")
-    print(nav_df.iloc[::5].head(10))
-
-# ───────────────── TODAY'S ACTIONS (END-OF-SCRIPT PRINT) ─────────────────
-if last_actions_rows:
-    today_str = datetime.today().strftime("%Y-%m-%d")
     print(
-        f"\n=== TODAY'S ACTIONS — {today_str} (window end: {last_te.date() if last_te is not None else 'N/A'}) ==="
+        "\nPer-asset hit rates:"
     )
+
+    if not hit_df.empty:
+        percentage_formatters = {
+            "HitRate_All": (
+                lambda value:
+                f"{value:.2%}"
+                if pd.notnull(value)
+                else "NA"
+            ),
+            "HitRate_Call": (
+                lambda value:
+                f"{value:.2%}"
+                if pd.notnull(value)
+                else "NA"
+            ),
+            "HitRate_Put": (
+                lambda value:
+                f"{value:.2%}"
+                if pd.notnull(value)
+                else "NA"
+            ),
+            "TargetHitRate": (
+                lambda value:
+                f"{value:.2%}"
+                if pd.notnull(value)
+                else "NA"
+            ),
+        }
+
+        print(
+            hit_df.to_string(
+                index=False,
+                formatters=percentage_formatters,
+            )
+        )
+
+    else:
+        print("No trades were executed.")
+
+    print(
+        "\nSample NAV, every five steps:"
+    )
+
+    print(
+        nav_df.iloc[::5].head(10)
+    )
+
+
+# ───────────────── FINAL WINDOW ACTIONS ─────────────────
+
+if last_actions_rows:
+    script_date = datetime.today().strftime(
+        "%Y-%m-%d"
+    )
+
+    print(
+        f"\n=== FINAL SIMULATED WINDOW — {script_date} "
+        f"(window end: "
+        f"{last_te.date() if last_te is not None else 'N/A'}) ==="
+    )
+
     actions_df = pd.DataFrame(
         last_actions_rows,
-        columns=["Ticker", "Action", "ExposureFrac", "IntendedPremiumUSD", "EntryPrice", "Strike"],
+        columns=[
+            "Ticker",
+            "Action",
+            "ExposureFrac",
+            "PremiumUSD",
+            "EntryPrice",
+            "Strike",
+            "TargetPrice",
+            "TargetHit",
+            "ExitDate",
+            "ExitUnderlying",
+            "EntryOptionPrice",
+            "ExitOptionPrice",
+            "Contracts",
+            "PnL",
+        ],
     )
-    actions_df["absExp"] = actions_df["ExposureFrac"].abs()
-    actions_df = actions_df.sort_values(["absExp", "Ticker"], ascending=[False, True]).drop(
-        columns=["absExp"]
+
+    actions_df["AbsoluteExposure"] = (
+        actions_df["ExposureFrac"].abs()
+    )
+
+    actions_df = (
+        actions_df
+        .sort_values(
+            [
+                "AbsoluteExposure",
+                "Ticker",
+            ],
+            ascending=[
+                False,
+                True,
+            ],
+        )
+        .drop(
+            columns=["AbsoluteExposure"]
+        )
     )
 
     print(
-        f"Portfolio NAV: ${last_notes.get('PortfolioNAV', np.nan):,.2f} | "
-        f"Premium / NAV: {last_notes.get('PremiumToNAV', np.nan):.2f}× | "
-        f"Per-Trade Premium Cap: {last_notes.get('PerTradePremiumCap', np.nan):.2f}× NAV | "
-        f"Portfolio Premium Cap: {last_notes.get('PortfolioPremiumCap', np.nan):.2f}× NAV | "
-        f"StickyVol={last_notes.get('StickyVol', None)}"
+        f"Portfolio NAV: "
+        f"${last_notes.get('PortfolioNAV', np.nan):,.2f} | "
+        f"Premium / prior NAV: "
+        f"{last_notes.get('ActualPremiumToNAV', np.nan):.2f}× | "
+        f"Exit target: "
+        f"{last_notes.get('ExitTargetPct', np.nan):.0%} | "
+        f"Per-trade premium cap: "
+        f"{last_notes.get('PerTradePremiumCap', np.nan):.2f}× NAV | "
+        f"Portfolio premium cap: "
+        f"{last_notes.get('PortfolioPremiumCap', np.nan):.2f}× NAV | "
+        f"StickyVol="
+        f"{last_notes.get('StickyVol', None)}"
     )
 
     with pd.option_context(
         "display.float_format",
-        lambda v: f"{v:,.6f}" if isinstance(v, float) and abs(v) < 1000 else f"{v:,.2f}",
+        lambda value: (
+            f"{value:,.6f}"
+            if (
+                isinstance(value, float)
+                and abs(value) < 1000
+            )
+            else f"{value:,.2f}"
+        ),
     ):
-        print(actions_df.to_string(index=False))
+        print(
+            actions_df.to_string(
+                index=False
+            )
+        )
+
 else:
     print(
-        "\n(No step windows executed; not enough data between START and END to form a train/hold cycle.)"
+        "\nNo rolling windows were executed. "
+        "There was not enough usable data to form a complete "
+        "training and holding cycle."
     )

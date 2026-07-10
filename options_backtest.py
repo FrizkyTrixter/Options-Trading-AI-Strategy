@@ -2,8 +2,8 @@
 # -*- coding: utf-8 -*-
 
 """
-Yahoo-only Equity Options Portfolio Backtester
-================================================
+Yahoo-only Equity Options Portfolio Backtester vs Buy-and-Hold
+================================================================
 
 Strategy
 --------
@@ -20,6 +20,8 @@ Strategy
 - Buy ATM calls for bullish predictions.
 - Buy ATM puts for bearish predictions.
 - Size positions using confidence, volatility and portfolio-level limits.
+- Compare the options strategy with an equal-weight buy-and-hold benchmark
+  invested across the same eligible stock universe.
 
 Option exit rule
 ----------------
@@ -78,8 +80,15 @@ TRAIN_WIN = 200
 HOLD_WIN = 20
 PURGE_WIN = HOLD_WIN
 
-# Initial portfolio value.
+# Initial portfolio value used by both the strategy and benchmark.
 INIT_NAV = 10_000.0
+
+# Buy-and-hold benchmark settings.
+#
+# The benchmark invests equal dollar amounts in every eligible ticker at the
+# first strategy window's opening price, then never rebalances. Adjusted Yahoo
+# prices are used so splits and cash distributions are reflected.
+BENCHMARK_ENTRY_FEE_BPS = 0.0
 
 # Classification thresholds.
 #
@@ -452,6 +461,116 @@ def ann_sortino(
     )
 
 
+def summarize_nav_series(
+    nav: pd.Series,
+    periodic_returns: pd.Series,
+    periods_per_year: float,
+) -> dict:
+    """Return a consistent set of performance statistics for a NAV series."""
+
+    nav = nav.dropna().sort_index()
+    periodic_returns = periodic_returns.dropna().sort_index()
+
+    if nav.empty:
+        return {
+            "FinalNAV": np.nan,
+            "TotalReturn": np.nan,
+            "CAGR": np.nan,
+            "MaxDrawdown": np.nan,
+            "Sharpe": np.nan,
+            "Sortino": np.nan,
+        }
+
+    initial_value = float(nav.iloc[0])
+    final_value = float(nav.iloc[-1])
+    elapsed_years = (nav.index[-1] - nav.index[0]).days / 365.25
+
+    if initial_value > 0 and elapsed_years > 0:
+        cagr = (final_value / initial_value) ** (1.0 / elapsed_years) - 1.0
+    else:
+        cagr = np.nan
+
+    return {
+        "FinalNAV": final_value,
+        "TotalReturn": final_value / initial_value - 1.0,
+        "CAGR": cagr,
+        "MaxDrawdown": max_drawdown(nav),
+        "Sharpe": ann_sharpe(periodic_returns, periods_per_year),
+        "Sortino": ann_sortino(periodic_returns, periods_per_year),
+    }
+
+
+def build_equal_weight_buy_and_hold(
+    adjusted_ohlc_by_ticker: dict,
+    start_date: pd.Timestamp,
+    evaluation_dates: pd.Index,
+    initial_nav: float,
+) -> tuple[pd.Series, list[str]]:
+    """Build a fixed-share, equal-weight buy-and-hold benchmark.
+
+    Each eligible ticker receives the same dollar allocation at the adjusted
+    opening price on ``start_date``. The resulting shares are held unchanged.
+    Benchmark NAV is marked using adjusted closes on the strategy NAV dates.
+    """
+
+    eligible = []
+
+    for ticker, prices in adjusted_ohlc_by_ticker.items():
+        if start_date not in prices.index:
+            continue
+
+        required_dates = evaluation_dates.intersection(prices.index)
+
+        if len(required_dates) != len(evaluation_dates):
+            continue
+
+        entry_price = float(prices.loc[start_date, "Open"])
+
+        if np.isfinite(entry_price) and entry_price > 0:
+            eligible.append(ticker)
+
+    if not eligible:
+        return pd.Series(dtype=float, name="BuyHoldNAV"), []
+
+    entry_fee_rate = BENCHMARK_ENTRY_FEE_BPS / 10_000.0
+    investable_nav = initial_nav * (1.0 - entry_fee_rate)
+    allocation_per_ticker = investable_nav / len(eligible)
+
+    shares = {}
+
+    for ticker in eligible:
+        entry_price = float(
+            adjusted_ohlc_by_ticker[ticker].loc[start_date, "Open"]
+        )
+        shares[ticker] = allocation_per_ticker / entry_price
+
+    values = []
+
+    for date in evaluation_dates:
+        total_value = 0.0
+
+        for ticker in eligible:
+            close_price = float(
+                adjusted_ohlc_by_ticker[ticker].loc[date, "Close"]
+            )
+            total_value += shares[ticker] * close_price
+
+        values.append(total_value)
+
+    benchmark = pd.Series(
+        values,
+        index=evaluation_dates,
+        name="BuyHoldNAV",
+        dtype=float,
+    )
+
+    # At the exact first timestamp, both portfolios begin at the same stated
+    # capital. The first close-to-close benchmark change is measured afterward.
+    benchmark.iloc[0] = initial_nav
+
+    return benchmark, eligible
+
+
 # ───────────────────────── MODEL HELPERS ─────────────────────────
 
 def make_rf() -> RandomForestClassifier:
@@ -727,6 +846,7 @@ if raw.empty:
 
 feat_by_tkr = {}
 ohlc_by_tkr = {}
+adjusted_ohlc_by_tkr = {}
 
 for ticker in TICKERS:
     try:
@@ -751,6 +871,12 @@ for ticker in TICKERS:
                 .astype("float64")
             )
 
+            adjusted_close = (
+                raw[ticker]["Adj Close"]
+                .reindex(close.index)
+                .astype("float64")
+            )
+
         else:
             close = raw["Close"].dropna()
 
@@ -768,6 +894,12 @@ for ticker in TICKERS:
 
             low = (
                 raw["Low"]
+                .reindex(close.index)
+                .astype("float64")
+            )
+
+            adjusted_close = (
+                raw["Adj Close"]
                 .reindex(close.index)
                 .astype("float64")
             )
@@ -822,14 +954,38 @@ for ticker in TICKERS:
             .dropna()
         )
 
+        # Derive adjusted OHLC values using Yahoo's adjustment factor. This is
+        # used only by the buy-and-hold total-return benchmark.
+        adjustment_factor = (
+            adjusted_close / close.replace(0, np.nan)
+        )
+
+        adjusted_ohlc = pd.DataFrame(
+            {
+                "Open": open_price * adjustment_factor,
+                "Close": adjusted_close,
+            }
+        )
+
+        adjusted_ohlc = (
+            adjusted_ohlc
+            .reindex(features.index)
+            .dropna()
+        )
+
         enough_history = (
             len(features)
             >= TRAIN_WIN + PURGE_WIN + HOLD_WIN + 1
         )
 
-        if enough_history and not ohlc.empty:
+        if (
+            enough_history
+            and not ohlc.empty
+            and not adjusted_ohlc.empty
+        ):
             feat_by_tkr[ticker] = features
             ohlc_by_tkr[ticker] = ohlc
+            adjusted_ohlc_by_tkr[ticker] = adjusted_ohlc
 
     except Exception as error:
         if VERBOSE:
@@ -878,6 +1034,14 @@ portfolio_nav = INIT_NAV
 
 nav_series = []
 step_ret_series = []
+comparison_start_date = None
+
+# Buy-and-hold state is initialized at the first executable strategy window.
+# It is then marked to market at EVERY completed backtest step so both NAVs
+# can be printed side by side inside the rolling loop.
+benchmark_tickers = []
+benchmark_shares = {}
+benchmark_nav_series = []
 
 feature_cols = None
 
@@ -1158,6 +1322,52 @@ for step_start in tqdm(
 
     if not scored:
         continue
+
+    # Record the common starting point once. Including the initial NAV fixes
+    # the former CAGR and drawdown measurement omission and gives the strategy
+    # and benchmark identical start capital and start date.
+    if comparison_start_date is None:
+        comparison_start_date = trade_start_date
+        nav_series.append((comparison_start_date, INIT_NAV))
+
+        # Establish the fixed-share, equal-weight buy-and-hold portfolio at
+        # the same first-window opening date and with the same initial NAV.
+        for ticker, prices in adjusted_ohlc_by_tkr.items():
+            if comparison_start_date not in prices.index:
+                continue
+
+            entry_price = float(
+                prices.loc[comparison_start_date, "Open"]
+            )
+
+            if np.isfinite(entry_price) and entry_price > 0:
+                benchmark_tickers.append(ticker)
+
+        if not benchmark_tickers:
+            raise RuntimeError(
+                "The buy-and-hold benchmark could not be initialized at "
+                "the first strategy window."
+            )
+
+        entry_fee_rate = BENCHMARK_ENTRY_FEE_BPS / 10_000.0
+        investable_benchmark_nav = INIT_NAV * (1.0 - entry_fee_rate)
+        benchmark_allocation = (
+            investable_benchmark_nav / len(benchmark_tickers)
+        )
+
+        for ticker in benchmark_tickers:
+            benchmark_entry_price = float(
+                adjusted_ohlc_by_tkr[ticker]
+                .loc[comparison_start_date, "Open"]
+            )
+
+            benchmark_shares[ticker] = (
+                benchmark_allocation / benchmark_entry_price
+            )
+
+        benchmark_nav_series.append(
+            (comparison_start_date, INIT_NAV)
+        )
 
 
     # ───────────────────── 2. SELECT TOP CONVICTIONS ─────────────────────
@@ -1756,6 +1966,36 @@ for step_start in tqdm(
         )
     )
 
+    # Mark the fixed-share buy-and-hold benchmark at this exact strategy
+    # step-end date. This is deliberately done inside the loop so every
+    # completed rolling window prints BOTH NAV values immediately.
+    buy_hold_nav = 0.0
+
+    for ticker in benchmark_tickers:
+        prices = adjusted_ohlc_by_tkr[ticker]
+
+        if trade_end_date not in prices.index:
+            raise RuntimeError(
+                f"Missing adjusted benchmark price for {ticker} on "
+                f"{trade_end_date.date()}."
+            )
+
+        benchmark_close = float(
+            prices.loc[trade_end_date, "Close"]
+        )
+
+        buy_hold_nav += (
+            benchmark_shares[ticker]
+            * benchmark_close
+        )
+
+    benchmark_nav_series.append(
+        (
+            trade_end_date,
+            buy_hold_nav,
+        )
+    )
+
     if VERBOSE:
         premium_to_nav = (
             actual_premium_deployed
@@ -1764,9 +2004,10 @@ for step_start in tqdm(
 
         print(
             f"[{trade_end_date.date()}] "
-            f"NAV=${portfolio_nav:,.2f}  "
-            f"StepPnL={step_pnl_sum:+,.2f}  "
-            f"Traded={nonzero_positions}  "
+            f"Strategy NAV=${portfolio_nav:,.2f}  |  "
+            f"Buy & Hold NAV=${buy_hold_nav:,.2f}  |  "
+            f"StepPnL={step_pnl_sum:+,.2f}  |  "
+            f"Traded={nonzero_positions}  |  "
             f"Premium={premium_to_nav:.2f}× NAV"
         )
 
@@ -1830,61 +2071,80 @@ ret_df = (
     .sort_index()
 )
 
+benchmark_nav_df = (
+    pd.DataFrame(
+        benchmark_nav_series,
+        columns=["Date", "BuyHoldNAV"],
+    )
+    .set_index("Date")
+    .sort_index()
+)
 
-if nav_df.empty:
+
+if nav_df.empty or comparison_start_date is None:
     print(
         "\nNo portfolio NAV was produced. "
         "Check the data coverage and window sizes."
     )
 
 else:
-    final_nav = float(
-        nav_df["NAV"].iloc[-1]
+    # Use the exact same timestamps for both portfolios. The first timestamp is
+    # the opening date of the first strategy window; subsequent timestamps are
+    # the strategy's holding-window end dates.
+    comparison_dates = nav_df.index
+
+    benchmark_nav = (
+        benchmark_nav_df["BuyHoldNAV"]
+        .reindex(comparison_dates)
     )
 
-    maximum_drawdown = max_drawdown(
-        nav_df["NAV"]
+    if benchmark_nav.empty or benchmark_nav.isna().any():
+        raise RuntimeError(
+            "The step-by-step buy-and-hold NAV series is incomplete."
+        )
+
+    # Window returns are measured from each NAV observation to the next.
+    strategy_period_returns = nav_df["NAV"].pct_change().dropna()
+    benchmark_period_returns = benchmark_nav.pct_change().dropna()
+
+    periods_per_year = ANNUAL_BARS / HOLD_WIN
+
+    strategy_stats = summarize_nav_series(
+        nav_df["NAV"],
+        strategy_period_returns,
+        periods_per_year,
     )
 
-    elapsed_years = (
-        nav_df.index[-1]
-        - nav_df.index[0]
-    ).days / 365.25
-
-    if elapsed_years > 0:
-        cagr = (
-            final_nav / INIT_NAV
-        ) ** (
-            1.0 / elapsed_years
-        ) - 1.0
-    else:
-        cagr = np.nan
-
-    steps_per_year = (
-        ANNUAL_BARS
-        / HOLD_WIN
+    benchmark_stats = summarize_nav_series(
+        benchmark_nav,
+        benchmark_period_returns,
+        periods_per_year,
     )
 
-    sharpe = ann_sharpe(
-        ret_df["StepRet"],
-        steps_per_year,
+    comparison_df = pd.DataFrame(
+        {
+            "OptionsStrategy": strategy_stats,
+            "BuyAndHold": benchmark_stats,
+        }
+    ).T
+
+    comparison_df["ExcessFinalNAV"] = (
+        comparison_df["FinalNAV"]
+        - benchmark_stats["FinalNAV"]
     )
 
-    sortino = ann_sortino(
-        ret_df["StepRet"],
-        steps_per_year,
-    )
-
-    time_in_market = (
-        time_in_market_steps
-        / max(1, total_steps)
-    )
+    time_in_market = time_in_market_steps / max(1, total_steps)
 
     print(
         "\n"
-        "=== PORTFOLIO RESULTS "
-        "(PURGED ROLLING TEST, ATM CALLS/PUTS, "
-        "10% UNDERLYING EXIT TARGET) ==="
+        "=== STRATEGY VS EQUAL-WEIGHT BUY-AND-HOLD "
+        "(PURGED ROLLING TEST) ==="
+    )
+
+    print(
+        f"Comparison start: {comparison_start_date.date()} | "
+        f"Comparison end: {comparison_dates[-1].date()} | "
+        f"Benchmark tickers: {len(benchmark_tickers)}"
     )
 
     print(
@@ -1893,25 +2153,57 @@ else:
         f"Training bars: {TRAIN_WIN} | "
         f"Purge bars: {PURGE_WIN} | "
         f"Test bars: {HOLD_WIN} | "
-        f"Steps: {len(nav_df):,}"
+        f"Completed test windows: {len(strategy_period_returns):,}"
+    )
+
+    display_comparison = comparison_df.copy()
+
+    for column in [
+        "TotalReturn",
+        "CAGR",
+        "MaxDrawdown",
+    ]:
+        display_comparison[column] = display_comparison[column].map(
+            lambda value: f"{value:.2%}" if pd.notnull(value) else "NA"
+        )
+
+    for column in ["FinalNAV", "ExcessFinalNAV"]:
+        display_comparison[column] = display_comparison[column].map(
+            lambda value: f"${value:,.2f}" if pd.notnull(value) else "NA"
+        )
+
+    for column in ["Sharpe", "Sortino"]:
+        display_comparison[column] = display_comparison[column].map(
+            lambda value: f"{value:.2f}" if pd.notnull(value) else "NA"
+        )
+
+    print("\nPerformance comparison:")
+    print(display_comparison.to_string())
+
+    strategy_outperformance = (
+        strategy_stats["FinalNAV"]
+        - benchmark_stats["FinalNAV"]
     )
 
     print(
-        f"Final NAV: ${final_nav:,.2f} "
-        f"({final_nav / INIT_NAV:.2f}×)"
-    )
-
-    print(
-        f"CAGR: {cagr:.2%} | "
-        f"Max Drawdown: {maximum_drawdown:.1%} | "
-        f"Sharpe: {sharpe:.2f} | "
-        f"Sortino: {sortino:.2f}"
+        "\nFinal-NAV difference versus buy-and-hold: "
+        f"${strategy_outperformance:+,.2f}"
     )
 
     print(
         "Time in market "
         f"(steps with premium deployed): {time_in_market:.1%}"
     )
+
+    comparison_nav_df = pd.DataFrame(
+        {
+            "OptionsStrategy": nav_df["NAV"],
+            "BuyAndHold": benchmark_nav,
+        }
+    )
+
+    print("\nStrategy and benchmark NAV at every completed step:")
+    print(comparison_nav_df.to_string())
 
 
     # ───────────────────── PER-ASSET RESULTS ─────────────────────
@@ -2024,15 +2316,6 @@ else:
 
     else:
         print("No trades were executed.")
-
-    print(
-        "\nSample NAV, every five steps:"
-    )
-
-    print(
-        nav_df.iloc[::5].head(10)
-    )
-
 
 # ───────────────── FINAL WINDOW ACTIONS ─────────────────
 

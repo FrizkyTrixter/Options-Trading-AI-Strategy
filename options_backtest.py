@@ -10,6 +10,8 @@ Strategy
 - Download daily stock data from Yahoo Finance.
 - Build backward-looking technical and cross-sectional features.
 - Train a rolling Random Forest classifier.
+- Purge 20 bars between training and trading so forward-return labels from
+  the training set cannot overlap the out-of-sample trading window.
 - Predict whether each stock will:
     0 = fall by more than DOWN_TARGET
     1 = remain between the two thresholds
@@ -67,8 +69,14 @@ START = "2022-01-01"
 END = datetime.today().strftime("%Y-%m-%d")
 
 # Rolling modeling windows.
+#
+# TRAIN_WIN is the number of fully labelled observations used to fit and
+# calibrate the model. HOLD_WIN is both the prediction horizon and the option
+# holding period. Because each training label looks HOLD_WIN bars forward, a
+# purge gap of the same length is required between training and trading.
 TRAIN_WIN = 200
 HOLD_WIN = 20
+PURGE_WIN = HOLD_WIN
 
 # Initial portfolio value.
 INIT_NAV = 10_000.0
@@ -816,7 +824,7 @@ for ticker in TICKERS:
 
         enough_history = (
             len(features)
-            >= TRAIN_WIN + HOLD_WIN + 1
+            >= TRAIN_WIN + PURGE_WIN + HOLD_WIN + 1
         )
 
         if enough_history and not ohlc.empty:
@@ -858,7 +866,7 @@ for dataframe in feat_by_tkr.values():
 
 dates = sorted(master_dates)
 
-if len(dates) < TRAIN_WIN + HOLD_WIN + 1:
+if len(dates) < TRAIN_WIN + PURGE_WIN + HOLD_WIN + 1:
     raise RuntimeError(
         "Not enough dates remained after constructing the master calendar."
     )
@@ -874,10 +882,19 @@ step_ret_series = []
 feature_cols = None
 
 # Advance by one full holding window after each rebalance.
+#
+# Each step contains:
+#     TRAIN_WIN fully labelled training observations
+#     PURGE_WIN bars during which the newest training labels resolve
+#     HOLD_WIN out-of-sample trading bars
+#
+# The purge prevents a training target from using any close from the trading
+# window. For example, the label on the final training row is known at the
+# close immediately before the first test-window open.
 steps = list(
     range(
         0,
-        len(dates) - TRAIN_WIN - HOLD_WIN,
+        len(dates) - TRAIN_WIN - PURGE_WIN - HOLD_WIN + 1,
         HOLD_WIN,
     )
 )
@@ -919,10 +936,18 @@ for step_start in tqdm(
     desc="Portfolio",
 ):
     training_start = step_start
-    training_end = step_start + TRAIN_WIN
+    training_end = training_start + TRAIN_WIN
 
-    testing_start = training_end
-    testing_end = training_end + HOLD_WIN
+    # IMPORTANT: purge the next HOLD_WIN bars. The target attached to a
+    # training row uses the close HOLD_WIN bars later, so these bars must pass
+    # before the simulated trade can begin. This guarantees that every label
+    # used by both the Random Forest and the probability calibrator was fully
+    # observable before the first test-window open.
+    purge_start = training_end
+    purge_end = purge_start + PURGE_WIN
+
+    testing_start = purge_end
+    testing_end = testing_start + HOLD_WIN
 
     trade_start_date = dates[testing_start]
     trade_end_date = dates[testing_end - 1]
@@ -960,6 +985,20 @@ for step_start in tqdm(
             or len(testing_ohlc) != HOLD_WIN
         ):
             continue
+
+        # Defensive timing check. The final training label looks HOLD_WIN bars
+        # ahead. Its resolution date must be strictly before the first trade
+        # date; otherwise the window would contain lookahead leakage.
+        final_training_position = training_end - 1
+        final_label_resolution_position = (
+            final_training_position + HOLD_WIN
+        )
+
+        if final_label_resolution_position >= testing_start:
+            raise RuntimeError(
+                "Lookahead-protection failure: a training label overlaps "
+                "the test window."
+            )
 
         # Establish the model feature list once.
         if feature_cols is None:
@@ -1844,12 +1883,16 @@ else:
     print(
         "\n"
         "=== PORTFOLIO RESULTS "
-        "(ATM CALLS/PUTS, 10% UNDERLYING EXIT TARGET) ==="
+        "(PURGED ROLLING TEST, ATM CALLS/PUTS, "
+        "10% UNDERLYING EXIT TARGET) ==="
     )
 
     print(
         f"Universe size: {len(TICKERS)} | "
         f"Top-N per step: {TOP_N_TRADE} | "
+        f"Training bars: {TRAIN_WIN} | "
+        f"Purge bars: {PURGE_WIN} | "
+        f"Test bars: {HOLD_WIN} | "
         f"Steps: {len(nav_df):,}"
     )
 
